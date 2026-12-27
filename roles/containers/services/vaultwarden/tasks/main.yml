@@ -3,6 +3,7 @@
   community.docker.docker_container:
     name: "{{ container_name }}"
     image: vaultwarden/server:latest
+    pull: true
     ports:
       - "127.0.0.1:{{ ext_port }}:80"
     volumes: 
