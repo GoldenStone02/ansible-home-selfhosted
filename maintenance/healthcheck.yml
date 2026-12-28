@@ -1,4 +1,9 @@
 ---
+# Healthcheck for Docker daemon, expected containers, DNS resolution, and disk space
+#
+# Usage:
+#   ansible-playbook maintenance/healthcheck.yml
+
 - name: "Healthcheck self-hosted services"
   hosts: raspberry_pi
   become: true
@@ -6,35 +11,36 @@
     container_definitions:
       - enabled: "{{ enable_homer | default(false) }}"
         name: homer
-
       - enabled: "{{ enable_pihole | default(false) }}"
         name: pihole-unbound
-
       - enabled: "{{ enable_nginx | default(false) }}"
         name: nginxproxymanager
-
       - enabled: "{{ enable_redlib | default(false) }}"
         name: redlib
-
       - enabled: "{{ enable_openbooks | default(false) }}"
         name: openbooks
-
       - enabled: "{{ enable_jellyfin | default(false) }}"
         name: jellyfin
-
       - enabled: "{{ enable_uptime_kuma | default(false) }}"
         name: uptimekuma
-
       - enabled: "{{ enable_vaultwarden | default(false) }}"
         name: vaultwarden
-
       - enabled: "{{ enable_portainer | default(false) }}"
         name: portainer
-
       - enabled: "{{ enable_watchtower | default(false) }}"
         name: watchtower
 
   tasks:
+    - name: Verify Docker daemon is active
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - is-active
+          - docker
+      register: docker_status
+      changed_when: false
+      failed_when: docker_status.stdout | trim != 'active'
+
     - name: Build expected container list
       ansible.builtin.set_fact:
         expected_containers: >-
@@ -49,29 +55,56 @@
       ansible.builtin.debug:
         var: expected_containers
 
-    - name: Check expected containers are running
+    - name: Check expected containers status
       community.docker.docker_container_info:
         name: "{{ item }}"
       loop: "{{ expected_containers }}"
       register: container_checks
 
-    - name: Verify expected containers are running
+    - name: Verify expected containers are running and healthy
       ansible.builtin.assert:
         that:
           - item.exists
           - item.container.State.Running
+          - not (item.container.State.Restarting | default(false))
+          - (item.container.State.Health.Status | default('healthy')) != 'unhealthy'
         fail_msg: >-
-          Expected container '{{ item.item }}' is missing or not running.
+          Container '{{ item.item }}' failed health check
+          (exists={{ item.exists }},
+          running={{ item.container.State.Running | default(false) }},
+          restarting={{ item.container.State.Restarting | default(false) }},
+          health={{ item.container.State.Health.Status | default('none') }}).
       loop: "{{ container_checks.results }}"
+      loop_control:
+        label: "{{ item.item }}"
 
-    - name: Check DNS resolves via Pi-hole
+    - name: Check local DNS resolves via Pi-hole
       ansible.builtin.command:
-        cmd: "dig +short @127.0.0.1 {{ host_tld }}"
+        argv:
+          - dig
+          - +short
+          - "@127.0.0.1"
+          - "{{ host_tld }}"
       register: dns_check
       changed_when: false
-      failed_when: dns_check.stdout == ""
+      failed_when: dns_check.stdout | trim == ""
+      when:
+        - enable_pihole | default(false)
+        - host_tld is defined
 
-    - name: Check disk usage is below 90%
+    - name: Check upstream external DNS resolution from host
+      ansible.builtin.command:
+        argv:
+          - getent
+          - ahostsv4
+          - example.com
+      environment:
+        RES_OPTIONS: "attempts:1 timeout:3"
+      register: external_dns_check
+      changed_when: false
+      failed_when: external_dns_check.rc != 0
+
+    - name: Check root disk usage is below 90%
       ansible.builtin.assert:
         that:
           - (ansible_facts['mounts'] | selectattr('mount', 'equalto', '/') | first).size_available
@@ -80,4 +113,4 @@
 
     - name: Report status
       ansible.builtin.debug:
-        msg: "All checks passed — containers up, DNS resolving, disk OK"
+        msg: "All checks passed — Docker active, containers healthy, local & upstream DNS resolving, disk OK"

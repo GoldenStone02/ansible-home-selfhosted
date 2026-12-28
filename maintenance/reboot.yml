@@ -1,0 +1,35 @@
+---
+# Safely reboot the Raspberry Pi and verify all services recover automatically
+#
+# Usage:
+#   ansible-playbook maintenance/reboot.yml
+#   ansible-playbook maintenance/reboot.yml -e post_reboot_delay=25
+
+- name: "Reboot host and wait for Docker recovery"
+  hosts: raspberry_pi
+  become: true
+  vars:
+    reboot_timeout: 300
+    post_reboot_delay: 15
+
+  tasks:
+    - name: Reboot the host and wait for SSH to return
+      ansible.builtin.reboot:
+        msg: "Reboot initiated by Ansible maintenance/reboot.yml"
+        reboot_timeout: "{{ reboot_timeout }}"
+        post_reboot_delay: "{{ post_reboot_delay }}"
+
+    - name: Wait for Docker service to become active
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - is-active
+          - docker
+      register: docker_service_check
+      changed_when: false
+      retries: 10
+      delay: 3
+      until: docker_service_check.rc == 0
+
+- name: "Run post-reboot healthcheck"
+  ansible.builtin.import_playbook: healthcheck.yml

@@ -1,0 +1,157 @@
+---
+# Remote container lifecycle management (replaces scripts/start.sh & scripts/stop.sh)
+#
+# Examples:
+#   ansible-playbook maintenance/containers.yml -e container_action=start
+#   ansible-playbook maintenance/containers.yml -e container_action=stop
+#   ansible-playbook maintenance/containers.yml -e container_action=restart
+#   ansible-playbook maintenance/containers.yml -e container_action=restart -e target=vaultwarden
+#   ansible-playbook maintenance/containers.yml -e container_action=stop -e target=homer,openbooks
+
+- name: "Manage Docker container lifecycle"
+  hosts: raspberry_pi
+  become: true
+  vars:
+    container_action: "restart"
+    target: ""
+    container_definitions:
+      - enabled: "{{ enable_homer | default(false) }}"
+        name: homer
+      - enabled: "{{ enable_pihole | default(false) }}"
+        name: pihole-unbound
+      - enabled: "{{ enable_nginx | default(false) }}"
+        name: nginxproxymanager
+      - enabled: "{{ enable_redlib | default(false) }}"
+        name: redlib
+      - enabled: "{{ enable_openbooks | default(false) }}"
+        name: openbooks
+      - enabled: "{{ enable_jellyfin | default(false) }}"
+        name: jellyfin
+      - enabled: "{{ enable_uptime_kuma | default(false) }}"
+        name: uptimekuma
+      - enabled: "{{ enable_vaultwarden | default(false) }}"
+        name: vaultwarden
+      - enabled: "{{ enable_portainer | default(false) }}"
+        name: portainer
+      - enabled: "{{ enable_watchtower | default(false) }}"
+        name: watchtower
+
+  tasks:
+    - name: Validate requested action
+      ansible.builtin.assert:
+        that:
+          - container_action in ['start', 'stop', 'restart']
+        fail_msg: "Invalid container_action '{{ container_action }}'. Use one of: start, stop, restart."
+
+    - name: Query currently running containers (when stopping all)
+      community.docker.docker_host_info:
+        containers: true
+        containers_filters:
+          status:
+            - running
+      register: running_containers_info
+      when:
+        - target | trim | length == 0
+        - container_action == 'stop'
+
+    - name: Build target container list
+      ansible.builtin.set_fact:
+        target_containers: >-
+          {%- if target | trim | length > 0 -%}
+            {{ target.split(',') | map('trim') | reject('equalto', '') | list }}
+          {%- elif container_action == 'stop' -%}
+            {{
+              running_containers_info.containers
+              | map(attribute='Names')
+              | map('first')
+              | map('regex_replace', '^/', '')
+              | list
+            }}
+          {%- else -%}
+            {{
+              container_definitions
+              | selectattr('enabled', 'equalto', true)
+              | map(attribute='name')
+              | list
+            }}
+          {%- endif -%}
+
+    - name: Show action and target containers
+      ansible.builtin.debug:
+        msg: "Action={{ container_action }} | Targets={{ target_containers }}"
+
+    - name: Inspect target containers
+      community.docker.docker_container_info:
+        name: "{{ item }}"
+      loop: "{{ target_containers }}"
+      register: container_inspect
+      when: target_containers | length > 0
+
+    - name: Ensure all target containers exist
+      ansible.builtin.assert:
+        that:
+          - item.exists
+        fail_msg: >-
+          Container '{{ item.item }}' does not exist on {{ inventory_hostname }}.
+          Deploy it first using run.yml.
+      loop: "{{ container_inspect.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Start stopped target containers
+      ansible.builtin.command:
+        argv:
+          - docker
+          - container
+          - start
+          - "{{ item.item }}"
+      loop: "{{ container_inspect.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when:
+        - container_action == 'start'
+        - not item.container.State.Running
+      changed_when: true
+
+    - name: Stop running target containers
+      ansible.builtin.command:
+        argv:
+          - docker
+          - container
+          - stop
+          - "{{ item.item }}"
+      loop: "{{ container_inspect.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when:
+        - container_action == 'stop'
+        - item.container.State.Running
+      changed_when: true
+
+    - name: Restart target containers
+      ansible.builtin.command:
+        argv:
+          - docker
+          - container
+          - restart
+          - "{{ item.item }}"
+      loop: "{{ container_inspect.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when: container_action == 'restart'
+      changed_when: true
+
+    - name: Fetch current container status
+      ansible.builtin.command:
+        argv:
+          - docker
+          - ps
+          - -a
+          - --format
+          - "table {{ '{{.Names}}' }}\t{{ '{{.Status}}' }}"
+      register: container_status
+      changed_when: false
+
+    - name: Display container status
+      ansible.builtin.debug:
+        var: container_status.stdout_lines

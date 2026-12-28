@@ -1,4 +1,20 @@
 ---
+- name: Check internal DNS resolution
+  ansible.builtin.command:
+    cmd: "getent ahostsv4 example.com"
+  environment:
+    RES_OPTIONS: "attempts:1 timeout:2"
+  register: internal_dns_check
+  changed_when: false
+  failed_when: false
+
+- name: Temporarily use Google DNS when internal DNS is unavailable
+  ansible.builtin.lineinfile:
+    path: /etc/resolv.conf
+    regexp: '^nameserver'
+    line: 'nameserver 8.8.8.8'
+  when: internal_dns_check.rc != 0
+
 - name: Update and upgrade apt packages
   ansible.builtin.apt:
     upgrade: yes

@@ -1,0 +1,87 @@
+---
+# Disk, Docker, and APT cleanup (+ opt-in decommission of legacy scripts/)
+#
+# Examples:
+#   ansible-playbook maintenance/cleanup.yml
+#   ansible-playbook maintenance/cleanup.yml -e prune_containers=true
+#   ansible-playbook maintenance/cleanup.yml --tags remove_legacy_scripts
+
+- name: "Clean up Docker resources, APT cache, and optional legacy scripts"
+  hosts: raspberry_pi
+  become: true
+  vars:
+    prune_containers: false
+    prune_images: true
+    prune_images_all: true
+    prune_networks: false
+    prune_builder_cache: true
+    legacy_scripts_dir: "{{ home_dir | default('/home/' + ansible_user) }}/scripts"
+
+  tasks:
+    - name: Disk and Docker cleanup
+      tags:
+        - cleanup
+      block:
+        - name: Check root disk usage before cleanup
+          ansible.builtin.command:
+            argv:
+              - df
+              - -h
+              - /
+          register: disk_before
+          changed_when: false
+
+        - name: Prune unused Docker resources
+          community.docker.docker_prune:
+            containers: "{{ prune_containers | bool }}"
+            images: "{{ prune_images | bool }}"
+            images_filters: "{{ {'dangling': false} if (prune_images_all | bool) else {} }}"
+            networks: "{{ prune_networks | bool }}"
+            builder_cache: "{{ prune_builder_cache | bool }}"
+          register: docker_prune_result
+
+        - name: Clean APT cache and unused packages
+          ansible.builtin.apt:
+            autoremove: true
+            autoclean: true
+
+        - name: Check root disk usage after cleanup
+          ansible.builtin.command:
+            argv:
+              - df
+              - -h
+              - /
+          register: disk_after
+          changed_when: false
+
+        - name: Report cleanup results
+          ansible.builtin.debug:
+            msg:
+              - "Disk before: {{ disk_before.stdout_lines | last }}"
+              - "Disk after:  {{ disk_after.stdout_lines | last }}"
+              - >-
+                Docker space reclaimed:
+                images={{ docker_prune_result.images_space_reclaimed | default(0) }}B,
+                containers={{ docker_prune_result.containers_space_reclaimed | default(0) }}B,
+                builder_cache={{ docker_prune_result.builder_cache_space_reclaimed | default(0) }}B
+
+    - name: Remove legacy scripts and cronjob from server
+      tags:
+        - never
+        - remove_legacy_scripts
+      block:
+        - name: Remove legacy Vaultwarden backup cronjob
+          ansible.builtin.cron:
+            name: "Vaultwarden Backup Cronjob"
+            user: root
+            state: absent
+
+        - name: Remove legacy scripts directory from host
+          ansible.builtin.file:
+            path: "{{ legacy_scripts_dir }}"
+            state: absent
+
+        - name: Confirm legacy scripts removal
+          ansible.builtin.debug:
+            msg: >-
+              Removed legacy cronjob and '{{ legacy_scripts_dir }}' on {{ inventory_hostname }}.

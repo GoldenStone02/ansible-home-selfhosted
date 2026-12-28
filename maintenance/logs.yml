@@ -1,0 +1,119 @@
+---
+# Remote host diagnostics and Docker container log inspection (no SSH login needed)
+#
+# Examples:
+#   ansible-playbook maintenance/logs.yml
+#   ansible-playbook maintenance/logs.yml -e target=vaultwarden -e lines=100
+#   ansible-playbook maintenance/logs.yml -e target=pihole-unbound,nginxproxymanager -e lines=50
+
+- name: "Inspect host status and container logs"
+  hosts: raspberry_pi
+  become: true
+  vars:
+    target: ""
+    lines: 50
+
+  tasks:
+    - name: Gather host uptime
+      ansible.builtin.command:
+        argv:
+          - uptime
+      register: host_uptime
+      changed_when: false
+
+    - name: Gather root disk usage
+      ansible.builtin.command:
+        argv:
+          - df
+          - -h
+          - /
+      register: host_disk
+      changed_when: false
+
+    - name: Gather memory usage
+      ansible.builtin.command:
+        argv:
+          - free
+          - -h
+      register: host_memory
+      changed_when: false
+
+    - name: List all Docker containers
+      ansible.builtin.command:
+        argv:
+          - docker
+          - ps
+          - -a
+          - --format
+          - "table {{ '{{.Names}}' }}\t{{ '{{.Status}}' }}\t{{ '{{.Image}}' }}"
+      register: docker_ps
+      changed_when: false
+
+    - name: Show host and container overview
+      ansible.builtin.debug:
+        msg:
+          - "Uptime: {{ host_uptime.stdout | trim }}"
+          - "Disk:   {{ host_disk.stdout_lines | last }}"
+          - "Memory: {{ host_memory.stdout_lines[1] | default('') }}"
+
+    - name: Show container table
+      ansible.builtin.debug:
+        var: docker_ps.stdout_lines
+
+    - name: Detect non-running or restarting containers when no target is given
+      ansible.builtin.command:
+        argv:
+          - docker
+          - ps
+          - -a
+          - --filter
+          - status=exited
+          - --filter
+          - status=restarting
+          - --filter
+          - status=dead
+          - --format
+          - "{{ '{{.Names}}' }}"
+      register: unhealthy_containers
+      changed_when: false
+      when: target | trim | length == 0
+
+    - name: Determine containers to fetch logs for
+      ansible.builtin.set_fact:
+        log_targets: >-
+          {%- if target | trim | length > 0 -%}
+            {{ target.split(',') | map('trim') | reject('equalto', '') | list }}
+          {%- else -%}
+            {{ unhealthy_containers.stdout_lines | default([]) }}
+          {%- endif -%}
+
+    - name: Fetch container logs
+      ansible.builtin.command:
+        argv:
+          - docker
+          - logs
+          - --tail
+          - "{{ lines }}"
+          - --timestamps
+          - "{{ item }}"
+      loop: "{{ log_targets }}"
+      register: container_logs
+      changed_when: false
+      failed_when: false
+      when: log_targets | length > 0
+
+    - name: Display container logs
+      ansible.builtin.debug:
+        msg:
+          - "=== Logs for {{ item.item }} (last {{ lines }} lines, rc={{ item.rc }}) ==="
+          - "{{ (item.stdout_lines + item.stderr_lines) | default(['(no output)']) }}"
+      loop: "{{ container_logs.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Report when no logs needed
+      ansible.builtin.debug:
+        msg: "All containers are running. Pass '-e target=<container>' to inspect a specific container's logs."
+      when:
+        - target | trim | length == 0
+        - log_targets | length == 0

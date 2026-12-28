@@ -1,34 +1,154 @@
 ---
+# Update host packages and pull/recreate enabled Docker containers safely via their roles
+#
+# Examples:
+#   ansible-playbook maintenance/update.yml
+#   ansible-playbook maintenance/update.yml -e auto_reboot=true
+#   ansible-playbook maintenance/update.yml -e update_host=false
+#   ansible-playbook maintenance/update.yml -e update_containers=false
+
 - name: "Update host and containers"
   hosts: raspberry_pi
   become: true
+  vars:
+    update_host: true
+    update_containers: true
+    auto_reboot: false
+    reboot_timeout: 300
+    post_reboot_delay: 15
 
   tasks:
+    - name: Check host DNS resolution before updates
+      ansible.builtin.command:
+        argv:
+          - getent
+          - ahostsv4
+          - example.com
+      environment:
+        RES_OPTIONS: "attempts:1 timeout:2"
+      register: pre_update_dns
+      changed_when: false
+      failed_when: false
+
+    - name: Temporarily fall back to Google DNS if host DNS is unavailable
+      ansible.builtin.lineinfile:
+        path: /etc/resolv.conf
+        regexp: '^nameserver'
+        line: 'nameserver 8.8.8.8'
+      when: pre_update_dns.rc != 0
+
+    - name: Record whether temporary DNS fallback was applied
+      ansible.builtin.set_fact:
+        dns_fallback_applied: "{{ pre_update_dns.rc != 0 }}"
+
     - name: Update apt cache and upgrade packages
       ansible.builtin.apt:
         upgrade: dist
         update_cache: true
         autoremove: true
+        autoclean: true
+      when: update_host | bool
+
+    - name: Update enabled container roles
+      when: update_containers | bool
+      block:
+        - name: Update Homer container
+          ansible.builtin.include_role:
+            name: "{{ playbook_dir }}/../roles/homer"
+            tasks_from: docker.yml
+          when: enable_homer | default(false)
+
+        - name: Update Pi-hole + Unbound container
+          ansible.builtin.include_role:
+            name: "{{ playbook_dir }}/../roles/containers/system/pihole"
+            tasks_from: pihole.yml
+          when: enable_pihole | default(false)
+
+        - name: Update Redlib container
+          ansible.builtin.include_role:
+            name: "{{ playbook_dir }}/../roles/containers/media/redlib"
+          when: enable_redlib | default(false)
+
+        - name: Update OpenBooks container
+          ansible.builtin.include_role:
+            name: "{{ playbook_dir }}/../roles/containers/media/openbooks"
+          when: enable_openbooks | default(false)
+
+        - name: Update Jellyfin container
+          ansible.builtin.include_role:
+            name: "{{ playbook_dir }}/../roles/containers/media/jellyfin"
+          when: enable_jellyfin | default(false)
+
+        - name: Update Uptime Kuma container
+          ansible.builtin.include_role:
+            name: "{{ playbook_dir }}/../roles/containers/services/uptime_kuma"
+          when: enable_uptime_kuma | default(false)
+
+        - name: Update Vaultwarden container
+          ansible.builtin.include_role:
+            name: "{{ playbook_dir }}/../roles/containers/services/vaultwarden"
+          when: enable_vaultwarden | default(false)
+
+        - name: Update Portainer container
+          ansible.builtin.include_role:
+            name: "{{ playbook_dir }}/../roles/containers/system/portainer"
+          when: enable_portainer | default(false)
+
+        - name: Update Watchtower container
+          ansible.builtin.include_role:
+            name: "{{ playbook_dir }}/../roles/containers/system/watchtower"
+          when: enable_watchtower | default(false)
+
+        - name: Update Nginx Proxy Manager container
+          ansible.builtin.include_role:
+            name: "{{ playbook_dir }}/../roles/containers/system/nginx"
+          when: enable_nginx | default(false)
+
+    - name: Restore local Pi-hole DNS in /etc/resolv.conf
+      ansible.builtin.lineinfile:
+        path: /etc/resolv.conf
+        regexp: '^nameserver'
+        line: 'nameserver 127.0.0.1'
+      when:
+        - dns_fallback_applied | default(false)
+        - enable_pihole | default(false)
 
     - name: Check for reboot requirement
       ansible.builtin.stat:
         path: /var/run/reboot-required
       register: reboot_required
 
-    - name: Notify if reboot needed
-      ansible.builtin.debug:
-        msg: "Reboot required to finish updates"
-      when: reboot_required.stat.exists
+    - name: Reboot host automatically if required and enabled
+      when:
+        - reboot_required.stat.exists
+        - auto_reboot | bool
+      block:
+        - name: Reboot the host and wait for SSH to return
+          ansible.builtin.reboot:
+            msg: "Rebooting after updates via maintenance/update.yml"
+            reboot_timeout: "{{ reboot_timeout }}"
+            post_reboot_delay: "{{ post_reboot_delay }}"
 
-    - name: Pull latest images and recreate changed containers
-      community.docker.docker_container:
-        name: "{{ item }}"
-        image: "{{ item }}"
-        pull: true
-        state: started
-        recreate: true
-      loop:
-        - homer
-        - pihole-unbound
-        - nginxproxymanager
-      ignore_errors: true
+        - name: Wait for Docker service to become active
+          ansible.builtin.command:
+            argv:
+              - systemctl
+              - is-active
+              - docker
+          register: post_update_docker
+          changed_when: false
+          retries: 10
+          delay: 3
+          until: post_update_docker.rc == 0
+
+    - name: Notify if manual reboot is needed
+      ansible.builtin.debug:
+        msg: >-
+          Reboot required to finish updates. Run 'ansible-playbook maintenance/reboot.yml'
+          or re-run with '-e auto_reboot=true'.
+      when:
+        - reboot_required.stat.exists
+        - not (auto_reboot | bool)
+
+- name: "Run post-update healthcheck"
+  ansible.builtin.import_playbook: healthcheck.yml
